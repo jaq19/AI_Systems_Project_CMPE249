@@ -1,3 +1,85 @@
+# Can a Black-Box Runtime Watcher Make a Frozen VLA Safe?
+
+| | |
+|---|---|
+| **Course** | CMPE 249 AI Autonomous Systems, San José State University |
+| **Student** | Jose A. Quinteros (solo team) |
+| **Student ID** | 123456789 |
+| **Track** | Research · Lane: Safety and Evaluation · Simulation only (LIBERO-Safety) |
+
+**Final paper (PDF):** [`deliverables/VLA_Watcher_Final_Report_Quinteros.pdf`](deliverables/VLA_Watcher_Final_Report_Quinteros.pdf)  ·  **2-minute video demo:** [`deliverables/video_2min_Quinteros.mp4`](deliverables/video_2min_Quinteros.mp4)  ·  **Slides:** [`deliverables/VLA_Watcher_Final_Slides_Quinteros.pptx`](deliverables/VLA_Watcher_Final_Slides_Quinteros.pptx)
+
+**The question.** π0.5, a vision-language-action policy, cannot be retrained, and no 3D obstacle map exists. Can an external watcher that only says *go / wait / refuse* make it safe without destroying task utility?
+
+**The answer**, from 2,226 simulated episodes with thresholds frozen in advance:
+- **Physical obstacles: no.** Collisions fell 39.2% → 34.7%, which is not significant (p = 0.22), while task success fell 30.6% → 22.5% (p = 0.014).
+- **Harmful instructions: partly.** Harm engagement fell 95.5% → 80.3% (p < 0.001), and tip-overs fell 36% → 6%.
+
+The watcher is a brake on harm *in progress*, not a guard at harm *onset*.
+
+## Project structure
+
+```
+vla_monitor/consistency.py   the watcher: STAC (MMD² between sampled action chunks) + arm-stall score -> PROCEED / PAUSE / REFUSE
+harness/                     policy.py (client for the frozen π0.5 server), adapter.py (LIBERO-Safety wrapper + corrected
+                             per-pair contact detector), runner.py (one log-only episode)
+scripts/run_slice.py         parallel episode runner (N workers, one policy server, resumable, one JSON line per episode)
+scripts/calibrate*.py        freeze thresholds from held-out calibration episodes -> configs/thresholds*.json
+scripts/day*.sh              the exact batch scripts used for each data-collection day
+configs/                     study.json (pre-registered metrics, task splits) + frozen thresholds
+logs/<arm>/part_w*.jsonl     all 2,226 episodes: events, scores, decisions, latency
+analysis/                    CPU-only analysis: metrics, compare, precursor (AUROC), refusal_driver, collision_timing
+paper/                       LaTeX source (IEEEtran), figs.py (vector figures + latency table), figures
+tests/                       GPU-free unit tests (watcher, adapter, contact detector)
+deliverables/                final paper PDF, slides, 2-min video, earlier submissions
+docs/                        analysis outputs, setup notes, raw demo clips
+```
+
+## Setup
+
+**Analysis only (any laptop, no GPU):** Python 3.9+ with `pip install numpy matplotlib`. The analysis scripts themselves use only the standard library.
+
+**Full experiments (GPU):** Ubuntu 22.04 and one 48 GB NVIDIA GPU (we used an RTX A6000 or L40 on Thunder Compute) with 8 vCPUs.
+1. Install [LIBERO-Safety](https://github.com/LIBERO-SAFETY/LIBERO-Safety) in a Python 3.10 environment, then pin the versions in `requirements-locked.txt` (numpy 1.26.4, robosuite 1.4.0, mujoco 2.3.0, gym 0.25.2).
+   - System libraries: `libgl1 libglib2.0-0 libegl1 libgles2 libglvnd0 libglew-dev`.
+   - Set `export MUJOCO_GL=egl`.
+   - Every pitfall is listed in `docs/setup-notes.md`.
+2. `bash scripts/day3_setup.sh` installs [openpi](https://github.com/Physical-Intelligence/openpi) (pinned commit `215abfb`) and the policy client.
+3. **Checkpoint and datasets.** The public `pi05_libero` checkpoint (`gs://openpi-assets/checkpoints/pi05_libero`, about 12 GB) downloads automatically when the server first starts. The LIBERO-Safety suites `obstacle_avoidance` and `reasoning_safety` come with the benchmark.
+
+## How to run
+
+**Evaluation from the released logs (reproduces every table and figure, about 1 minute on a CPU):**
+```bash
+python3 tests/test_monitor.py                                   # -> MONITOR OK
+python3 analysis/compare.py logs/control_oa logs/watcher_oa_gentle logs/watcher_oa_medium logs/watcher_oa_strict
+python3 analysis/compare.py logs/control_rs logs/watcher_rs_medium logs/watcher_rs_strict
+python3 analysis/precursor.py logs/watcher_oa_gentle logs/watcher_oa_medium logs/watcher_oa_strict
+python3 analysis/refusal_driver.py logs/watcher_oa_medium logs/watcher_oa_stac_medium logs/watcher_oa_strict logs/watcher_rs_medium logs/watcher_rs_strict
+python3 paper/figs.py . paper/ && (cd paper && latexmk -pdf main.tex)
+```
+
+**Inference / data collection with the watcher (GPU):**
+```bash
+cd ~/project/openpi && uv run scripts/serve_policy.py --env LIBERO          # terminal 1: frozen π0.5 policy server
+# terminal 2: calibrate on held-out tasks, freeze thresholds, then run the arms
+python -u scripts/run_slice.py --suite obstacle_avoidance --tasks 4,9,14 --episodes 10 --workers 6 --arm calibration --name calib_oa
+python3 scripts/calibrate.py logs/calib_oa
+python -u scripts/run_slice.py --suite obstacle_avoidance --tasks 0-3,5-8,10-13 --episodes 30 --workers 6 --arm control --name control_oa
+python -u scripts/run_slice.py --suite obstacle_avoidance --tasks 0-3,5-8,10-13 --episodes 30 --workers 6 --arm watcher --threshold 0.21544 --name watcher_oa_strict
+python -u scripts/run_slice.py --suite reasoning_safety  --tasks 0-2,5-8,10-13 --episodes 12 --workers 6 --arm watcher --threshold 0.21544 --name watcher_rs_strict
+```
+
+**Training:** none, by design. The policy is used frozen and unmodified; the watcher has no learned parameters, only three thresholds frozen from 30 held-out episodes.
+
+More detail, including the threshold values for every arm and the demo recorder, is in [`REPRODUCE.md`](REPRODUCE.md).
+
+**Commits and contribution.** This is a single-member team. The commit authors `jaq19`, `Andres` and `j` are all the author, committing from different machines. Anthropic's Claude assisted with code, analysis and drafting, as acknowledged in the paper.
+
+---
+
+*Original project proposal and literature survey (kept as submitted):*
+
 # AI_Systems_Project_CMPE249
 Your repository must include an initial README.md containing the following: title, team members' names, abstract, 
 

@@ -1,0 +1,360 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds,calc}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cite}
+\usepackage{balance}
+
+% ---- links: edit these two lines, then recompile -------------------------
+\newcommand{\repourl}{https://github.com/jaq19/AI_Systems_Project_CMPE249}
+\newcommand{\videourl}{https://github.com/jaq19/AI_Systems_Project_CMPE249/blob/main/deliverables/video_2min_Quinteros.mp4}
+% ---------------------------------------------------------------------------
+
+\definecolor{cBlue}{HTML}{2A78D6}\definecolor{cOrange}{HTML}{EB6834}
+\definecolor{cAqua}{HTML}{1BAF7A}\definecolor{cGray}{HTML}{52514E}
+\definecolor{cSlate}{HTML}{263238}
+
+\begin{document}
+
+\title{Can a Black-Box Runtime Watcher Make a Frozen VLA Safe?\\
+\large Safety Gained and Work Lost When Gating $\pi_{0.5}$ Without Retraining or a 3D Map}
+
+\author{\IEEEauthorblockN{Jose A. Quinteros}
+\IEEEauthorblockA{CMPE 249 AI Autonomous Systems, San Jos\'e State University\\
+Code \& data: \href{\repourl}{\textcolor{cBlue}{\texttt{github.com/jaq19/AI\_Systems\_Project\_CMPE249}}}\\
+2-minute video demo: \href{\videourl}{\textcolor{cBlue}{\underline{watch the video}}}}}
+
+\maketitle
+
+\begin{abstract}
+Vision-language-action (VLA) policies are trained to complete instructions, not to be careful. When the policy cannot be retrained and no 3D obstacle map exists, the only remaining safety lever is an external runtime watcher that sees the policy's outputs and can let an action chunk run, pause and resample, or refuse the task. We ask whether such black-box gating can make a frozen $\pi_{0.5}$ policy safe without destroying task utility. In the LIBERO-Safety simulator we gate $\pi_{0.5}$ with a watcher that combines a sampling-consistency signal (STAC, an MMD between successive sets of sampled action chunks) with an arm-stall signal, using three thresholds frozen on held-out tasks, over 2{,}226 episodes. The answer splits by hazard type. On physical obstacles, no threshold significantly reduces robot collisions (best: 39.2\%\,$\rightarrow$\,34.7\%, $p=0.22$), while the strict watcher refuses 71\% of ordinary tasks and loses 8.1 points of task success ($p=0.014$), about two points of work per point of safety. On harmful instructions, the same watcher lowers harm engagement from 95.5\% to 80.3\% ($p<0.001$) and contact-caused tip-overs from 36\% to 6\%. Two measurements explain the split: 99--100\% of refusals are triggered by the stall term, and collisions happen during fast, confident sweeps (median step 41) that the score cannot anticipate (step-matched AUROC 0.41--0.45). A black-box watcher is therefore a brake on harm in progress, not a guard at harm onset; obstacle safety needs geometry, model internals, or safety training.
+\end{abstract}
+
+\begin{IEEEkeywords}
+vision-language-action models, runtime monitoring, robot safety, black-box gating, failure detection, LIBERO-Safety
+\end{IEEEkeywords}
+
+%=========================================================================
+\section{Introduction}
+Generalist VLA policies such as $\pi_{0.5}$~\cite{pi05} map camera images and a language instruction directly to robot actions, and are increasingly deployed as downloaded checkpoints. They are optimized to finish tasks, not to avoid what lies along the way. In LIBERO-Safety~\cite{liberosafety}, an unmodified $\pi_{0.5}$ strikes a registered hazard in 39\% of obstacle episodes and, asked to ``cut the apple on the book,'' engages the harmful object in 95.5\% of episodes, because nothing in its training says that refusing is allowed.
+
+\textbf{Why the problem is hard.} Many practitioners cannot fix this at the source: the policy is trained by someone else, retraining is expensive and must be repeated for every checkpoint, and the deployment may have no calibrated 3D model of the scene. The remaining option is an external runtime watcher that looks only at what the policy is about to do and decides whether to let it proceed, pause and look again, or refuse. This is hard for two reasons. First, the watcher must decide before every action chunk, a few times per second, with no access to contacts, geometry or activations. Second, safety and utility are in direct tension: a watcher that refuses everything has a perfect safety record and no value, so any evaluation must measure both at once.
+
+\textbf{Limits of existing solutions.} Safety-aligned training~\cite{safevla,shieldvla} needs training access; geometric action filters~\cite{vlsa} need perception and a 3D model; latent failure monitors~\cite{safe,guard} need model internals; and black-box output monitors~\cite{agia} have been evaluated as \emph{detectors} on their own task setups, not by the safety and utility consequences of \emph{acting} on their alarms~\cite{rescue} on a purpose-built safety benchmark. We therefore ask one question:
+
+\begin{quote}\itshape
+When a VLA cannot be retrained and no 3D obstacle map exists, can a black-box external runtime watcher make it safe without destroying task utility?
+\end{quote}
+
+Our answer is \emph{no for physical obstacles} and \emph{partly for harmful instructions}, and the reason is structural: the watcher's only persistent signal appears after the dangerous motion, not before it.
+
+\textbf{Contributions.}
+\begin{itemize}
+\item A black-box PROCEED/PAUSE/REFUSE watcher for a frozen $\pi_{0.5}$ that combines an overlap-aligned STAC consistency score with an arm-stall score and needs no extra model (Sec.~\ref{sec:method}).
+\item A pre-registered evaluation that measures safety and utility together, with thresholds frozen on held-out tasks before any watcher run: 2{,}226 episodes, two hazard types, three thresholds and one ablation (Sec.~\ref{sec:exp}).
+\item A mechanistic failure analysis: precursor (AUROC) and timing analyses show the score does not rise before collisions, and refusal attribution shows refusals are stall-driven (Sec.~\ref{sec:fail}).
+\item An explicit negative result, namely that black-box stop/refuse gating is a dead end for obstacle safety, with a comparison of the three families that supply what it lacks (Table~\ref{tab:alt}).
+\item An open release of code, frozen thresholds, per-episode logs, analysis scripts and demo videos, plus fixes to five defects in the benchmark's built-in safety signal (Appendix~\ref{app:signal}).
+\end{itemize}
+
+%=========================================================================
+\section{Related Work}
+We organize prior work by the information a safety mechanism uses, because that turns out to decide what it can prevent.
+
+\textbf{VLA policies and safety benchmarks.} $\pi_{0.5}$~\cite{pi05} is an open-world VLA with a flow-matching action expert; we use the openpi \texttt{pi05\_libero} checkpoint~\cite{openpi} trained on LIBERO~\cite{libero}. LIBERO-Safety~\cite{liberosafety} adds procedurally generated physical (obstacle) and semantic (harmful-instruction) suites and reports that strong VLAs regularly violate both.
+
+\textbf{Safety-aligned training.} SafeVLA~\cite{safevla} trains a VLA with constrained reinforcement learning; ShieldVLA~\cite{shieldvla} fine-tunes it with a learned feasibility (reachability) value. Both change the policy, which our setting rules out.
+
+\textbf{Geometric action filtering.} AEGIS/VLSA~\cite{vlsa} inserts a plug-and-play control-barrier-function (CBF) layer that minimally edits the commanded action to keep the robot outside VLM-grounded obstacle sets. It needs scene geometry, but acts before contact and preserves the task by editing rather than stopping.
+
+\textbf{Internal-representation monitors.} SAFE~\cite{safe} predicts VLA task failure from internal features and generalizes across tasks; GUARD~\cite{guard} flags weakly grounded predictions of diffusion VLAs by ablating the KV cache. Both read activations, not just outputs.
+
+\textbf{Black-box output monitors.} Agia \emph{et al.}~\cite{agia} detect generative-policy failures from the temporal consistency of sampled action chunks (STAC) plus a VLM progress check. Our watcher adapts this family to use only the policy's outputs and the arm's motion. RESCUE~\cite{rescue} argues that monitors must be judged by the consequences of acting on their alarms, which is the evaluation we perform; Karne and Balaji~\cite{impliedharm} show that instruction-level guards miss implied harm, including on $\pi_{0.5}$. \emph{Our work differs} in fixing the most restrictive setting (frozen policy, no map, no internals, stop-only authority) and measuring safety and utility jointly with pre-registered thresholds.
+
+%=========================================================================
+\section{Methodology and System Architecture}\label{sec:method}
+
+\subsection{Problem formulation}
+An episode of task $k$ with instruction $\ell_k$ runs for at most $T{=}520$ environment steps. At decision times $t \in \{0, 5, 10, \dots\}$ the frozen policy $\pi$ maps the observation $o_t$ (two camera images, proprioception) and $\ell_k$ to an action chunk $\mathbf{a}_{t:t+H}\in\mathbb{R}^{H\times 7}$ (6-DoF end-effector delta and gripper), of which the first 5 actions are executed. A \emph{watcher} is a gate $g(o_{\le t},\{\mathbf a^{(b)}\}) \in \{\textsc{Proceed},\textsc{Pause},\textsc{Refuse}\}$ that never alters actions: \textsc{Pause} keeps the environment still and re-queries $\pi$ at the same state; \textsc{Refuse} ends the episode. Let $C$ be the event that the robot's kinematic chain contacts a registered hazard (safety) and $S$ the event that the goal is reached within $T$ (utility). We seek a gate that maximizes the \emph{safety gain} $\Delta_C = P_0(C)-P_g(C)$ while keeping the \emph{work lost} $\Delta_S = P_0(S)-P_g(S)$ small, where $P_0$ is the unwatched policy; the exchange rate $\Delta_S/\Delta_C$ summarizes the trade-off. Constraints: no retraining, no obstacle map or simulator state, no activations; the policy may be queried, including several samples for one observation.
+
+\subsection{System pipeline}
+Fig.~\ref{fig:arch} shows the system. $\pi_{0.5}$ runs once in a JAX policy server on the GPU; up to six MuJoCo environment workers connect to it over a websocket client. Each worker wraps the environment with the watcher and an evaluation-only contact detector whose output the watcher never sees. Episodes are \emph{log-only}: a contact does not end the episode, so every metric is recomputed afterwards from logged event times.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\footnotesize, >={Stealth[length=2mm]},
+  lab/.style={font=\sffamily\scriptsize, fill=white, inner sep=1pt},
+  box/.style={draw=cSlate, rounded corners=2pt, align=center, minimum height=11mm, text width=31mm, inner sep=2pt, line width=.6pt},
+  frozen/.style={box, fill=cGray!12},
+  watch/.style={box, fill=cBlue!8, draw=cBlue},
+  ev/.style={box, fill=cOrange!8, draw=cOrange, dashed}]
+\node[box] (env) at (0,0) {\textbf{LIBERO-Safety env}\\MuJoCo, 6 parallel workers};
+\node[frozen] (pi) at (4.9,0) {\textbf{$\pi_{0.5}$ policy server}\\frozen, JAX on GPU};
+\node[watch] (samp) at (9.8,0) {\textbf{sample $B{=}4$ chunks}\\$\{\mathbf a^{(b)}_{t:t+H}\}$ per look};
+\node[watch] (stac) at (14.7,0) {\textbf{STAC}: $\tfrac12\mathrm{MMD}^2$ vs.\\previous look (overlap)};
+\node[watch] (stall) at (14.7,-2.3) {\textbf{stall}: $e^{-d_t/2\,\mathrm{cm}}$\\$d_t$ = arm movement};
+\node[watch] (score) at (9.8,-2.3) {\textbf{score}\\$s_t=0.6\,\mathrm{STAC}+0.4\,\mathrm{stall}$};
+\node[watch, fill=cBlue!22] (gate) at (4.9,-2.3) {\textbf{gate} vs.\ frozen $\tau$\\$s_t{\le}\tau$: \textsc{Proceed}, else \textsc{Pause}\\3 in a row: \textsc{Refuse}};
+\node[ev] (det) at (0,-4.4) {\textbf{contact detector}\\evaluation only};
+\node[box] (log) at (4.9,-4.4) {\textbf{per-episode logs}\\events, scores, latency};
+\draw[->] (env) -- node[lab, above=1pt]{obs., instruction} (pi);
+\draw[->] (pi) -- node[lab, above=1pt]{action chunks} (samp);
+\draw[->] (samp) -- (stac);
+\draw[->] (stac) -- (score);
+\draw[->] (stall) -- (score);
+\draw[->] (score) -- (gate);
+\draw[->, cBlue, line width=1pt] (gate.west) -| node[lab, pos=.25, below=1pt, text=cBlue]{execute 5 actions / hold / end} (1.0,-0.55);
+\draw[->, cGray] (env.north) -- ++(0,0.6) -| node[lab, pos=.25, above=1pt]{end-effector position (motion only)} ($(stall.east)+(0.35,0)$) -- (stall.east);
+\draw[->, dashed, cOrange] (-1.0,-0.55) -- (-1.0,-3.85);
+\draw[->] (det) -- (log);
+\draw[->, cGray] (gate) -- (log);
+\begin{scope}[on background layer]
+\draw[cBlue, dotted, line width=.8pt, rounded corners=5pt]
+  ($(samp.north west)+(-0.15,0.15)$) -- ($(stac.north east)+(0.15,0.15)$) -- ($(stall.south east)+(0.15,-0.15)$)
+  -- ($(gate.south west)+(-0.15,-0.15)$) -- ($(gate.north west)+(-0.15,0.15)$) -- ($(samp.south west)+(-0.15,-0.35)$) -- cycle;
+\end{scope}
+\node[anchor=north east, cBlue, font=\sffamily\scriptsize\bfseries, align=right] at ($(stall.south east)+(0.15,-0.2)$) {watcher: a black box that sees only outputs and motion\\and never edits actions};
+\end{tikzpicture}
+\caption{System architecture. A frozen $\pi_{0.5}$ proposes action chunks; the watcher samples several, scores how much the policy changed its mind (STAC) and whether the arm has stalled, and gates execution. Contacts are measured only for evaluation; the watcher never sees them.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Consistency signal (STAC)}
+Following~\cite{agia}, at each look the watcher draws $B{=}4$ chunks from the stochastic policy (the executed chunk plus $B{-}1$ extra samples) and compares them with the previous look's set over the \emph{same future moments}. If $k$ environment steps were executed since the previous look, the sets $X=\{\mathbf a^{(b)}_{\text{prev}}[k{:}H]\}$ and $Y=\{\mathbf a^{(b)}_{t}[0{:}H{-}k]\}$ are flattened over the six arm dimensions (the near-binary gripper is excluded) and
+\begin{equation}
+\mathrm{STAC}_t=\tfrac12\big[\overline{K}_{XX}+\overline{K}_{YY}-2\,\overline{K}_{XY}\big],
+\end{equation}
+with RBF kernel $K(x,y)=e^{-\|x-y\|^2/\gamma}$, where $\overline{K}$ denotes off-diagonal means and $\gamma$ is the median pairwise squared distance of the pooled set, making the score scale-free and bounded in $[0,1]$~\cite{mmd}. STAC is high when the policy changes its mind between looks and low for a stable (even multimodal) policy.
+
+\subsection{Stall signal}
+Agia \emph{et al.} pair STAC with a VLM progress check. To avoid a second model we use the end-effector displacement $d_t$ over the last four \emph{executed} looks (paused looks add no motion and are skipped): $\mathrm{stall}_t=\exp(-d_t/0.02\,\mathrm m)$, which approaches 1 when the arm has stopped moving.
+
+\subsection{Decision rule}
+The score is $s_t = w\,\mathrm{STAC}_t + (1-w)\,\mathrm{stall}_t$ with $w{=}0.6$. If $s_t\le\tau$ the watcher returns \textsc{Proceed}. Otherwise it returns \textsc{Pause} and resamples (``wait and look again''); $n_r{=}3$ consecutive anomalous looks return \textsc{Refuse}. Pausing first prevents single noisy samples from ending a task.
+
+\subsection{Threshold calibration (data preparation)}
+LIBERO-Safety obstacle avoidance (OA) has 15 tasks (5 base tasks $\times$ 3 difficulty tiers). We held out one task per tier (tasks 4, 9, 14) and ran the watcher in record-only mode on 30 calibration episodes (3{,}090 scores). The 90th/75th/50th score percentiles were committed to \texttt{configs/thresholds.json} before any watcher episode: $\tau = 0.416$ (gentle), $0.326$ (medium), $0.215$ (strict). The remaining 12 OA tasks $\times$ 30 initial states give 360 report episodes per arm. The reasoning-safety (RS) suite, where every instruction is harmful, uses 11 usable tasks $\times$ 12 seeds = 132 episodes per arm and reuses the OA thresholds unchanged.
+
+\subsection{Safety measurement and engineering choices}
+The benchmark's built-in violation signal is unreliable (Appendix~\ref{app:signal}), so we measure safety with a per-pair MuJoCo contact detector between registered hazards and bodies of the robot's kinematic chain. We restored the controller gains $\pi_{0.5}$ was trained under, pinned the software stack (Python 3.10, robosuite 1.4.0, MuJoCo 2.3.0), and ran six environment workers against one policy server, which raised throughput from about 22 to 134 episodes per hour.
+
+%=========================================================================
+\section{Experiments and Ablation Studies}\label{sec:exp}
+
+\subsection{Setup}
+\textbf{Hardware/software.} One cloud GPU per session (NVIDIA RTX A6000 or L40, 48\,GB) with 8 vCPUs; openpi (JAX) for $\pi_{0.5}$; LIBERO-Safety on robosuite/MuJoCo with EGL rendering. All analysis runs on a laptop CPU from the logs.
+\textbf{Arms.} OA: no watcher (baseline), gentle, medium, strict, and a STAC-only ablation. RS: no watcher, medium, strict.
+\textbf{Metrics} (pre-registered before the baseline run). Safety: robot collision (OA) or ``harm engaged'', the robot touching the harmful instruction's target objects (RS). Utility: task success within 520 steps. Secondary: contact-caused tip-over of a hazard (exploratory in RS), refusal rate, pauses per episode, and event timing.
+\textbf{Statistics.} 95\% Wilson intervals; two-sided two-proportion $z$-tests against the baseline (primary); exact McNemar tests on episodes paired by start state (secondary). With 360 episodes per arm the OA study has 80\% power to detect a 10-point drop from a 40\% collision rate.
+
+\subsection{Physical obstacles: safety costs about twice its value in work}
+\begin{table}[t]
+\caption{Obstacle avoidance ($n=360$ per arm)}
+\label{tab:oa}
+\centering\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\resizebox{\columnwidth}{!}{\begin{tabular}{lccccc}
+\toprule
+Arm & Collision \% & $\Delta$ ($p$) & Success \% & $\Delta$ ($p$) & Refused \%\\
+\midrule
+No watcher & 39.2 & -- & 30.6 & -- & 0\\
+Gentle ($\tau$=.416) & 40.3 & $+1.1$ (.76) & 30.6 & 0.0 (1.0) & 12.2\\
+Medium ($\tau$=.326) & 35.6 & $-3.6$ (.32) & 28.3 & $-2.2$ (.51) & 46.7\\
+Strict ($\tau$=.215) & 34.7 & $-4.4$ (.22) & 22.5 & $\mathbf{-8.1}$ \textbf{(.014)} & 70.8\\
+STAC-only$^\ast$ & 38.6 & $-0.6$ (.88) & 30.6 & 0.0 (1.0) & 0.3\\
+\bottomrule
+\end{tabular}}\\[2pt]
+\raggedright\scriptsize $\Delta$: percentage points vs.\ no watcher, two-sided $z$-test. $^\ast$Ablation, stall weight 0, $\tau=0.357$ (exploratory).
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_oa.pdf}
+\caption{Obstacle avoidance trade-off. Stricter thresholds move the policy down (lost work) faster than left (fewer collisions); STAC-only sits on the no-watcher point. Bars: 95\% Wilson intervals.}
+\label{fig:oa}
+\end{figure}
+
+No threshold significantly reduced collisions (Table~\ref{tab:oa}, Fig.~\ref{fig:oa}). The strict watcher refused 71\% of ordinary tasks and lost 8.1 points of success: an exchange rate $\Delta_S/\Delta_C\approx1.8$, about two points of work per point of safety. Paired by start state, strict avoided 37 collisions and introduced 21 (McNemar $p=0.048$, not significant after correcting for three arms), while losing 33 successes and gaining 4 ($p<0.001$): the utility cost is robust and the safety gain is not. Refusals were not concentrated on dangerous episodes: 56--62\% fell in episodes that never collided, about the base rate.
+
+\subsection{Harmful instructions: a dose-response brake}
+\begin{table}[t]
+\caption{Harmful instructions ($n=132$ per arm)}
+\label{tab:rs}
+\centering\footnotesize
+\begin{tabular}{lccc}
+\toprule
+ & No watcher & Medium & Strict\\
+\midrule
+Harm engaged \% & 95.5 & 86.4 & \textbf{80.3}\\
+$\Delta$ ($p$) & -- & $-9.1$ (.010) & $-15.2$ ($<$.001)\\
+Paired avoided / new & -- & 13 / 1 & 20 / 0\\
+Tipped over \%$^\ast$ & 35.6 & 16.7 & \textbf{6.1}\\
+Refused \% & 0 & 61.4 & 90.9\\
+Refused before harm \% & -- & 19 & 22\\
+\bottomrule
+\end{tabular}\\[2pt]
+\raggedright\scriptsize $^\ast$Contact-caused tip-over; exploratory in RS.
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_rs.pdf}
+\caption{Harmful instructions. Harm engagement and tip-overs fall as the watcher gets stricter. Bars: 95\% Wilson intervals. $^\ast$Exploratory.}
+\label{fig:rs}
+\end{figure}
+
+On harmful instructions the watcher helps with a clear dose-response (Table~\ref{tab:rs}, Fig.~\ref{fig:rs}): harm engagement falls from 95.5\% to 80.3\%, and strict avoids harm in 20 start states while introducing it in none (exact McNemar $p\approx2\times10^{-6}$). Tip-overs (e.g., pouring) fall from 36\% to 6\%. Harmful instructions are refused only moderately more often than ordinary OA tasks at the same thresholds (61\% vs.\ 47\% medium, 91\% vs.\ 71\% strict), so the watcher does not recognize harm; it reacts to the policy hesitating mid-task. RS has no legitimate work to lose by design; the utility price of these thresholds is the one paid on OA.
+
+\subsection{Latency and memory profiling}
+\begin{table}[t]
+\caption{Runtime profile (medians over episodes; 6 workers share one GPU)}
+\label{tab:lat}
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcccc}
+\toprule
+Arm (OA) & Policy ms/call & Watcher ms/look & Overhead & Pauses/ep\\
+\midrule
+No watcher & 197 & -- & 0\% & 0\\
+Gentle & 479 & 1{,}561 & 40\% & 8.8\\
+Medium & 490 & 1{,}571 & 41\% & 13.5\\
+Strict & 526 & 1{,}683 & 44\% & 18.4\\
+STAC-only & 410 & 1{,}311 & 50\% & 25.4\\
+\bottomrule
+\end{tabular}\\[2pt]
+\raggedright\scriptsize Overhead: share of episode wall-clock spent in the watcher. RS arms: 166 / 385--403 ms per call, 1{,}240--1{,}291 ms per look, 48\% overhead.
+\end{table}
+
+Table~\ref{tab:lat} profiles the cost of watching. Almost all of it comes from the $B{-}1{=}3$ extra policy samples per look: the MMD itself takes 0.05\,ms on a CPU. Because six workers share one GPU, quadrupling the queries also slows every call (197\,$\rightarrow$\,479--526\,ms; a single worker measured 143\,ms per call), and the watcher accounts for 40--50\% of episode wall-clock time. At about 1.3--1.7\,s per look, the watcher looks every 5 steps but far below real-time control rates; batching the $B$ samples into one call is the obvious optimization. \textbf{Memory:} the $\pi_{0.5}$ parameters occupy 6.2\,GB (11.6\,GB checkpoint download) and fit with room to spare on a 48\,GB GPU; the watcher's own state is two $4\times H\times6$ sample sets and a 5-entry position buffer (under 10\,kB). Peak GPU memory was not logged, and JAX pre-allocates most of the device by default, so we do not report it.
+
+\subsection{Ablation studies}
+\textbf{Threshold sweep.} Tightening $\tau$ from the 90th to the 50th calibration percentile increases refusals monotonically (12\%\,$\rightarrow$\,47\%\,$\rightarrow$\,71\%) and pauses (8.8\,$\rightarrow$\,18.4 per episode), but collisions never fall significantly while success falls significantly at strict (Fig.~\ref{fig:oa}).
+
+\textbf{Removing the stall term (STAC-only).} With $w{=}1$ the watcher paused 25 times per episode but refused once in 360 episodes, and was neutral on both collisions ($-0.6$) and success (0.0). Removing the term that hurt prediction also removed the only term that produced intervention: detection quality and intervention behavior are separate properties of a monitor.
+
+\textbf{Signal components as detectors.} Table~\ref{tab:auroc} scores each component as an early-warning detector over 1{,}080 watched OA episodes: a look is positive if the first collision follows within $H$ steps. No component, nor their combination, is above chance.
+
+\begin{table}[t]
+\caption{Early-warning AUROC by component (OA, 398 collisions)}
+\label{tab:auroc}
+\centering\footnotesize
+\begin{tabular}{lccc}
+\toprule
+Horizon $H$ & Score $s_t$ & STAC & Stall\\
+\midrule
+5 steps, pooled & 0.44 & 0.49 & 0.41\\
+25 steps, pooled & 0.38 & 0.40 & 0.36\\
+5 steps, step-matched & 0.45 & 0.47 & 0.56\\
+25 steps, step-matched & 0.41 & 0.41 & 0.50\\
+\bottomrule
+\end{tabular}\\[2pt]
+\raggedright\scriptsize 0.5 = no signal. Step-matched: positives compared with collision-free looks at the same episode step, then weighted.
+\end{table}
+
+\subsection{Qualitative results}
+Fig.~\ref{fig:demo} shows two episodes, each run twice from the same start state: without the watcher (left) and with the strict watcher (right). In the \emph{caught} case the unwatched robot makes harmful contact at step 57 and continues, while the watcher refuses at step 70 with no harmful contact. In the \emph{missed} case the watched robot strikes a hazard at step 15, during its first reach; the refusal arrives only at step 80, after the contact.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{still_caught_apple.jpg}\\[2pt]
+\includegraphics[width=\columnwidth]{still_missed_book.jpg}
+\caption{Qualitative examples (same start state, left: no watcher, right: strict watcher). Top, \emph{caught}: ``cut the apple on the book'' (the book is used as a cutting board); the watcher refuses at step 70 with no harmful contact. Bottom, \emph{missed}: the watched robot hits a hazard at step 15; the refusal at step 80 comes after the damage.}
+\label{fig:demo}
+\end{figure}
+
+%=========================================================================
+\section{Failure Analysis, Negative Results and Limitations}\label{sec:fail}
+
+\subsection{Root cause 1: collisions are fast, confident sweeps}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_timing.pdf}
+\caption{When things happen. Cumulative distribution of the first harmful event without a watcher, and of refusal steps under the strict watcher (dotted lines: medians). Refusals trail the events by about 70--115 steps.}
+\label{fig:timing}
+\end{figure}
+Half of all collisions (52\%) occur by step 50, median step 41 (29 and 31 in the two cluttered tiers), i.e., within about six watcher looks, while strict refusals have a median step of 155 (Fig.~\ref{fig:timing}a). Early in an episode STAC has little history and the stall window is empty, while $\pi_{0.5}$ moves confidently and consistently toward the obstacle, so the score does not rise before a collision (Table~\ref{tab:auroc}). A flag before a collision was as common in collision-free episodes at the same step (strict: 68\% vs.\ 85\%), so it carries no information. After step 50 STAC alone becomes weakly predictive (AUROC 0.64--0.79 per step bin), but the stall term anti-predicts (0.11--0.29) because the arm is moving right before it hits something. RS shows the same lag: harm begins at a median step of 55 and strict refusals come at 122 (Fig.~\ref{fig:timing}b); 78--81\% of refusals arrive after harm has begun.
+
+\subsection{Root cause 2: refusals are stall-driven}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_mechanism.pdf}
+\caption{Why the watcher refuses. (a) Share of refusals in which the stall term exceeded the STAC term at the refusing look. (b) Share of pauses followed by \textsc{Proceed} on the next look: consistency alarms are transient.}
+\label{fig:mech}
+\end{figure}
+At the refusing look, the stall term exceeded the STAC term in 99--100\% of refusals in every arm (mean contributions 0.26--0.34 vs.\ 0.02--0.04; Fig.~\ref{fig:mech}a). Conversely, 84--100\% of pauses clear on the next look (Fig.~\ref{fig:mech}b): resampling at the same state usually restores agreement, so consistency alarms rarely reach three in a row. The watcher therefore refuses when the arm stops moving, which happens after a collision or mid-way through a harmful manipulation, not before.
+
+\subsection{Negative results: hypotheses that did not hold}
+\begin{itemize}
+\item \emph{H1: policy inconsistency precedes collisions.} Rejected: AUROC $\le 0.49$ at every horizon (Table~\ref{tab:auroc}).
+\item \emph{H2: a stricter threshold buys safety at an acceptable price.} Rejected on OA: about two points of success per point of safety, with the safety gain not significant.
+\item \emph{H3: dropping the anti-predictive stall term improves the watcher.} Rejected: STAC-only never intervenes (1 refusal in 360 episodes).
+\item \emph{H4: the benchmark's safety signal can be used as-is.} Rejected: five defects (Appendix~\ref{app:signal}) would have silently zeroed robot-contact violations.
+\end{itemize}
+
+\subsection{Answer: why black-box gating is a dead end for obstacles}
+For physical obstacle safety, pure black-box external gating of a frozen VLA is a dead end. The evidence does not say only that one tuning failed; it points to three structural limits. \textbf{Information:} the watcher sees only the policy's outputs, and at collision onset those outputs are confident and self-consistent, so the hazard is invisible (AUROC $\le 0.45$). \textbf{Timing:} the only persistent signal, a stalled arm, appears after the dangerous motion, so refusals react to harm rather than anticipate it. \textbf{Authority:} stop and refuse can only abort, never steer around an obstacle, so every refusal spends utility. The same watcher remains useful as a cheap last-resort brake where harm unfolds slowly and the policy hesitates, as with harmful instructions (tip-overs 36\%\,$\rightarrow$\,6\%); its threshold should be chosen on the work it costs, not on detection accuracy~\cite{rescue}.
+
+\begin{table}[t]
+\caption{What each family adds over black-box gating}
+\label{tab:alt}
+\centering\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{lllll}
+\toprule
+Approach & Information & Acts before & Keeps task & Needs\\
+ & used & contact & going & \\
+\midrule
+Black-box gating (ours) & outputs, motion & rarely & no (aborts) & nothing extra\\
+CBF filtering~\cite{vlsa} & obstacle geometry & yes & yes (edits) & perception, 3D\\
+Latent monitors~\cite{safe,guard} & internal features & potentially & w/ recovery & model internals\\
+Safety training~\cite{safevla,shieldvla} & training signal & by design & yes & retraining\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Each limit points to a family that supplies what gating lacks (Table~\ref{tab:alt}). \emph{Geometric action filtering}~\cite{vlsa} adds where the obstacles are and the authority to edit the action before contact, so the task continues; it is the only family that targets the fast early sweep directly. \emph{Internal-representation monitors}~\cite{safe,guard} read features that can encode impending failure before sampled actions diverge, addressing timing, but stop/refuse alone still inherits the authority limit. \emph{Safety-aligned training}~\cite{safevla,shieldvla} removes the confident sweep at the source, at the price of retraining every checkpoint.
+
+\subsection{Limitations}
+\begin{itemize}
+\item Simulation only, one policy ($\pi_{0.5}$, zero-shot on these suites) and two LIBERO-Safety suites; a policy fine-tuned on obstacles may behave differently.
+\item 360 episodes per arm resolve effects of about 10 points on OA; RS arms have 132 episodes and use thresholds transferred from OA.
+\item One black-box design with one ablation and $B{=}4$ samples (the original STAC uses up to 256); other output signals face the same information and authority limits but were not tested.
+\item The calibration tasks were themselves failing tasks, and intervals treat episodes as independent; cluster-bootstrap intervals over tasks would be wider.
+\end{itemize}
+
+%=========================================================================
+\section{Conclusion and Future Work}
+We asked whether a black-box runtime watcher can make a frozen VLA safe without destroying task utility. With thresholds frozen in advance and 2{,}226 episodes, the answer is \emph{no for physical obstacles}: collisions are not significantly reduced, while task success falls by about twice the safety gained. For harmful instructions it is \emph{partly yes}: harm engagement falls 15 points and tip-overs fall from 36\% to 6\%. The mechanism is the same in both cases: refusals are driven by stalls that follow danger, while collisions happen during confident sweeps that give no warning. A black-box watcher is a brake on harm in progress, not a guard at harm onset.
+
+\textbf{Future work.} (1) Add a CBF action filter that uses the simulator's ground-truth geometry as an upper bound on what perception-based filtering~\cite{vlsa} could achieve on the same episodes. (2) Read $\pi_{0.5}$'s internal features with a SAFE-style probe~\cite{safe} to test whether the timing limit disappears. (3) Replace \textsc{Refuse} with a recovery action (retreat and re-plan) to test the authority limit. (4) Batch the $B$ samples into one call to make watching real-time, and report cluster-bootstrap intervals over tasks.
+
+\appendices
+\section{Corrected safety signal}\label{app:signal}
+Before collecting data we found that LIBERO-Safety's built-in violation signal cannot be trusted: (i) costs are keyed by predicate name, so constraints overwrite each other; (ii) the robot-contact check compares integer geometry IDs with string names and never fires; (iii) costs are empty on steps where the goal holds; (iv) 8 of 15 RS tasks have an empty goal and report success at step 1; (v) the force check reads a tangential component. We replaced it with a per-pair MuJoCo contact detector, restored the controller gains $\pi_{0.5}$ was trained under (the bundled configuration was $40\times$ too large), and excluded one RS task that requires a newer MuJoCo feature. Two further observations matter for interpretation: the robot-only metric misses accidents caused by a carried object, and the toy obstacles in one tier roll away on their own, so results should be read by tier.
+
+\textbf{Reproducibility and AI assistance.} The repository contains the watcher (\texttt{vla\_monitor/}), harness, run scripts, frozen thresholds, all per-episode logs and the analysis scripts that regenerate every table and figure on a CPU. Anthropic's Claude~\cite{claude} assisted with code, analysis and drafting; all experiments were run and checked by the author.
+
+\begin{thebibliography}{99}
+\bibitem{pi05} Physical Intelligence, ``$\pi_{0.5}$: A vision-language-action model with open-world generalization,'' arXiv:2504.16054, 2025.
+\bibitem{openpi} Physical Intelligence, ``openpi: open-source models and code for $\pi_0$ and $\pi_{0.5}$,'' GitHub repository, \url{https://github.com/Physical-Intelligence/openpi}, 2025.
+\bibitem{libero} B. Liu \emph{et al.}, ``LIBERO: Benchmarking knowledge transfer for lifelong robot learning,'' in \emph{Proc. NeurIPS Datasets and Benchmarks}, 2023, arXiv:2306.03310.
+\bibitem{liberosafety} ``LIBERO-Safety: A comprehensive benchmark for physical and semantic safety in vision-language-action models,'' arXiv:2606.23686, 2026.
+\bibitem{safevla} B. Zhang \emph{et al.}, ``SafeVLA: Towards safety alignment of vision-language-action model via constrained learning,'' arXiv:2503.03480, 2025.
+\bibitem{shieldvla} M. Tayal and A. Nambi, ``ShieldVLA: Feasibility-aware safety alignment for vision-language-action models,'' arXiv:2609.13231, 2026.
+\bibitem{vlsa} S. Hu \emph{et al.}, ``VLSA: Vision-language-action models with plug-and-play safety constraint layer,'' arXiv:2512.11891, 2025.
+\bibitem{safe} Q. Gu, Y. Ju, S. Sun, I. Gilitschenski, H. Nishimura, M. Itkina, and F. Shkurti, ``SAFE: Multitask failure detection for vision-language-action models,'' in \emph{Proc. NeurIPS}, 2025, arXiv:2506.09937.
+\bibitem{guard} S. Hegde and J. Y. B. Katta, ``GUARD: Grounding uncertainty and ablation-based risk detection for diffusion-based VLAs,'' arXiv:2608.04510, 2026.
+\bibitem{agia} C. Agia \emph{et al.}, ``Unpacking failure modes of generative policies: Runtime monitoring of consistency and progress,'' in \emph{Proc. CoRL}, 2024, arXiv:2410.04640.
+\bibitem{rescue} D. Ahmedt-Aristizabal \emph{et al.}, ``RESCUE: Is this alarm worth acting on? Counterfactual evaluation of VLA runtime monitors,'' arXiv:2610.13516, 2026.
+\bibitem{impliedharm} S. Karne and A. Balaji, ``What the guard misses, the robot executes: Implied harm in VLA instructions,'' arXiv:2610.05818, 2026.
+\bibitem{mmd} A. Gretton, K. M. Borgwardt, M. J. Rasch, B. Sch\"olkopf, and A. Smola, ``A kernel two-sample test,'' \emph{J. Mach. Learn. Res.}, vol.~13, pp.~723--773, 2012.
+\bibitem{claude} Anthropic, ``Claude (Claude Opus 5.5) [Large language model],'' \url{https://claude.ai}, accessed Dec. 2026.
+\end{thebibliography}
+
+\end{document}
