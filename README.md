@@ -4,7 +4,7 @@
 |---|---|
 | **Course** | CMPE 249 AI Autonomous Systems, San José State University |
 | **Student** | Jose A. Quinteros (solo team) |
-| **Student ID** | 123456789 |
+| **Student ID** | YOUR_REAL_ID |
 | **Track** | Research · Lane: Safety and Evaluation · Simulation only (LIBERO-Safety) |
 
 **Final paper (PDF):** [`deliverables/VLA_Watcher_Final_Report_Quinteros.pdf`](deliverables/VLA_Watcher_Final_Report_Quinteros.pdf)  ·  **2-minute video demo:** [youtu.be/c5pJ_oDQCxI](https://youtu.be/c5pJ_oDQCxI) (YouTube)  ·  **Slides:** [`deliverables/VLA_Watcher_Final_Slides_Quinteros.pptx`](deliverables/VLA_Watcher_Final_Slides_Quinteros.pptx)
