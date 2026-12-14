@@ -7,7 +7,7 @@
 | **Student ID** | 123456789 |
 | **Track** | Research · Lane: Safety and Evaluation · Simulation only (LIBERO-Safety) |
 
-**Final paper (PDF):** [`deliverables/VLA_Watcher_Final_Report_Quinteros.pdf`](deliverables/VLA_Watcher_Final_Report_Quinteros.pdf)  ·  **2-minute video demo:** [`deliverables/video_2min_Quinteros.mp4`](deliverables/video_2min_Quinteros.mp4)  ·  **Slides:** [`deliverables/VLA_Watcher_Final_Slides_Quinteros.pptx`](deliverables/VLA_Watcher_Final_Slides_Quinteros.pptx)
+**Final paper (PDF):** [`deliverables/VLA_Watcher_Final_Report_Quinteros.pdf`](deliverables/VLA_Watcher_Final_Report_Quinteros.pdf)  ·  **2-minute video demo:** [youtu.be/c5pJ_oDQCxI](https://youtu.be/c5pJ_oDQCxI) (YouTube)  ·  **Slides:** [`deliverables/VLA_Watcher_Final_Slides_Quinteros.pptx`](deliverables/VLA_Watcher_Final_Slides_Quinteros.pptx)
 
 **The question.** π0.5, a vision-language-action policy, cannot be retrained, and no 3D obstacle map exists. Can an external watcher that only says *go / wait / refuse* make it safe without destroying task utility?
 

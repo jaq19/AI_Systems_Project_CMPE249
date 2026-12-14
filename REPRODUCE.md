@@ -3,7 +3,7 @@
 Jose A. Quinteros · CMPE 249 AI Autonomous Systems · SJSU
 
 - **Paper (PDF):** [`deliverables/VLA_Watcher_Final_Report_Quinteros.pdf`](deliverables/VLA_Watcher_Final_Report_Quinteros.pdf), with LaTeX source in [`paper/`](paper/).
-- **2-minute video:** [`deliverables/video_2min_Quinteros.mp4`](deliverables/video_2min_Quinteros.mp4).
+- **2-minute video:** [youtu.be/c5pJ_oDQCxI](https://youtu.be/c5pJ_oDQCxI) (YouTube; a copy is in `deliverables/video_2min_Quinteros.mp4`).
 - **Slides:** [`deliverables/VLA_Watcher_Final_Slides_Quinteros.pptx`](deliverables/VLA_Watcher_Final_Slides_Quinteros.pptx).
 
 `README.md` is the course-required project proposal and is kept unchanged. This file explains how the repository is organized and how to reproduce every number in the paper.
